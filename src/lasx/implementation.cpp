@@ -1320,48 +1320,63 @@ simdutf_warn_unused size_t implementation::utf8_length_from_utf32(
 #if SIMDUTF_FEATURE_UTF16 && SIMDUTF_FEATURE_UTF32
 simdutf_warn_unused size_t implementation::utf16_length_from_utf32(
     const char32_t *input, size_t length) const noexcept {
-  size_t pos = 0;
-  size_t count = 0;
-  const __m256i v_ffff256 = lasx_splat_u32(0x0000ffff);
-  while (pos + 32 <= length) {
-    const size_t max_chunk = size_t(1) << 28;
-    size_t chunk = (length - pos) & ~size_t(31);
+  size_t count = length;
+  const uint32_t *p = reinterpret_cast<const uint32_t *>(input);
+  const uint32_t *const end = p + length;
+  const __m256i zero = __lasx_xvldi(0);
+  while (size_t(end - p) >= 64) {
+    // Each 16-bit lane grows by at most 1 per 64 code points; cap chunk at
+    // 2^19 (<= 8192 iters) so acc1 + acc2 + acc3 + acc4 <= 32768 < 65535.
+    const size_t max_chunk = size_t(1) << 19;
+    size_t chunk = size_t(end - p) & ~size_t(63);
     if (chunk > max_chunk) {
       chunk = max_chunk;
     }
-    const size_t chunk_end = pos + chunk;
-    __m256i acc1 = __lasx_xvldi(0);
-    __m256i acc2 = __lasx_xvldi(0);
-    __m256i acc3 = __lasx_xvldi(0);
-    __m256i acc4 = __lasx_xvldi(0);
-    for (; pos < chunk_end; pos += 32) {
-      const uint32_t *p = reinterpret_cast<const uint32_t *>(input + pos);
-      acc1 =
-          __lasx_xvsub_w(acc1, __lasx_xvslt_wu(v_ffff256, __lasx_xvld(p, 0)));
-      acc2 =
-          __lasx_xvsub_w(acc2, __lasx_xvslt_wu(v_ffff256, __lasx_xvld(p, 32)));
-      acc3 =
-          __lasx_xvsub_w(acc3, __lasx_xvslt_wu(v_ffff256, __lasx_xvld(p, 64)));
-      acc4 =
-          __lasx_xvsub_w(acc4, __lasx_xvslt_wu(v_ffff256, __lasx_xvld(p, 96)));
-    }
+    const uint32_t *const chunk_end = p + chunk;
+    __m256i acc1 = zero;
+    __m256i acc2 = zero;
+    __m256i acc3 = zero;
+    __m256i acc4 = zero;
+    do {
+      __m256i hi0 = __lasx_xvpickod_h(__lasx_xvld(p, 0), __lasx_xvld(p, 32));
+      __m256i hi1 = __lasx_xvpickod_h(__lasx_xvld(p, 64), __lasx_xvld(p, 96));
+      __m256i hi2 = __lasx_xvpickod_h(__lasx_xvld(p, 128), __lasx_xvld(p, 160));
+      __m256i hi3 = __lasx_xvpickod_h(__lasx_xvld(p, 192), __lasx_xvld(p, 224));
+      acc1 = __lasx_xvsub_h(acc1, __lasx_xvslt_hu(zero, hi0));
+      acc2 = __lasx_xvsub_h(acc2, __lasx_xvslt_hu(zero, hi1));
+      acc3 = __lasx_xvsub_h(acc3, __lasx_xvslt_hu(zero, hi2));
+      acc4 = __lasx_xvsub_h(acc4, __lasx_xvslt_hu(zero, hi3));
+      p += 64;
+    } while (p < chunk_end);
     __m256i acc =
-        __lasx_xvadd_w(__lasx_xvadd_w(acc1, acc2), __lasx_xvadd_w(acc3, acc4));
+        __lasx_xvadd_h(__lasx_xvadd_h(acc1, acc2), __lasx_xvadd_h(acc3, acc4));
+    acc = __lasx_xvhaddw_wu_hu(acc, acc);
     acc = __lasx_xvhaddw_du_wu(acc, acc);
     acc = __lasx_xvhaddw_qu_du(acc, acc);
-    count +=
-        chunk + __lasx_xvpickve2gr_du(acc, 0) + __lasx_xvpickve2gr_du(acc, 2);
+    count += __lasx_xvpickve2gr_du(acc, 0) + __lasx_xvpickve2gr_du(acc, 2);
   }
-  __m128i v_ffff = lsx_splat_u32(0x0000ffff);
-  for (; pos + 4 <= length; pos += 4) {
-    __m128i in = __lsx_vld(reinterpret_cast<const uint32_t *>(input + pos), 0);
-    __m128i surrogate_bytemask = __lsx_vslt_wu(v_ffff, in);
-    size_t surrogate_count = __lsx_vpickve2gr_bu(
-        __lsx_vpcnt_b(__lsx_vmskltz_w(surrogate_bytemask)), 0);
-    count += 4 + surrogate_count;
+  for (; p + 16 <= end; p += 16) {
+    __m256i hi = __lasx_xvpickod_h(__lasx_xvld(p, 0), __lasx_xvld(p, 32));
+    __m256i cnt = __lasx_xvpcnt_b(__lasx_xvmskltz_h(__lasx_xvslt_hu(zero, hi)));
+    count += __lasx_xvpickve2gr_wu(cnt, 0) + __lasx_xvpickve2gr_wu(cnt, 4);
   }
-  return count +
-         scalar::utf32::utf16_length_from_utf32(input + pos, length - pos);
+  const __m128i zero128 = __lsx_vldi(0);
+  if (p + 8 <= end) {
+    __m128i hi = __lsx_vpickod_h(__lsx_vld(p, 0), __lsx_vld(p, 16));
+    __m128i cnt = __lsx_vpcnt_b(__lsx_vmskltz_h(__lsx_vslt_hu(zero128, hi)));
+    count += __lsx_vpickve2gr_bu(cnt, 0);
+    p += 8;
+  }
+  if (p + 4 <= end) {
+    __m128i hi = __lsx_vpickod_h(__lsx_vld(p, 0), zero128);
+    __m128i cnt = __lsx_vpcnt_b(__lsx_vmskltz_h(__lsx_vslt_hu(zero128, hi)));
+    count += __lsx_vpickve2gr_bu(cnt, 0);
+    p += 4;
+  }
+  while (p < end) {
+    count += (*p++ > 0xFFFF);
+  }
+  return count;
 }
 #endif // SIMDUTF_FEATURE_UTF16 && SIMDUTF_FEATURE_UTF32
 
